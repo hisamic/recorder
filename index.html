@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>録音・送信</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 520px; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; }
+  h1 { font-size: 1.4rem; }
+  label { display: block; margin-top: 1rem; font-weight: bold; }
+  input { width: 100%; padding: .6rem; font-size: 1rem; box-sizing: border-box; }
+  .row { display: flex; gap: .5rem; margin-top: 1.2rem; flex-wrap: wrap; }
+  button { flex: 1; padding: .9rem; font-size: 1rem; border: none; border-radius: 8px; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  #rec { background: #d93025; color: #fff; }
+  #stop { background: #444; color: #fff; }
+  #send { background: #1a73e8; color: #fff; }
+  #redo { background: #e0e0e0; }
+  #timer { font-size: 2rem; text-align: center; margin-top: 1rem; font-variant-numeric: tabular-nums; }
+  #status { margin-top: 1rem; padding: .8rem; border-radius: 8px; background: #f1f3f4; min-height: 1.5em; }
+  audio { width: 100%; margin-top: 1rem; }
+  .ok { background: #e6f4ea !important; } .err { background: #fce8e6 !important; }
+</style>
+</head>
+<body>
+<h1>録音・送信</h1>
+
+<label for="pid">参加者ID</label>
+<input id="pid" placeholder="例: P001" autocomplete="off">
+
+<div id="timer">00:00</div>
+
+<div class="row">
+  <button id="rec">● 録音開始</button>
+  <button id="stop" disabled>■ 停止</button>
+</div>
+
+<audio id="player" controls hidden></audio>
+
+<div class="row">
+  <button id="redo" disabled>録り直す</button>
+  <button id="send" disabled>送信する</button>
+</div>
+
+<div id="status">参加者IDを入力して「録音開始」を押してください。</div>
+
+<script>
+// ▼ 設定 ------------------------------------------------------------
+const ENDPOINT = 'https://script.google.com/macros/s/AKfycbxDzcRLcLYeQk4mgPFyZ2RWZLne8SDu2h_1yx496qdo9heTuA3PbFN82EOWWp-yT0_j/exec';
+const TOKEN = 'eq-de-sekaihe-hashin-go-go-go'; // Code.gs と同じ文字列
+const AUTO_UPLOAD = false;   // true にすると停止と同時に自動送信（確認・録り直しなし）
+const MAX_SECONDS = 600;     // 録音の上限（秒）。超えると自動停止
+// 実験用に加工なしの音を録る設定（ブラウザのノイズ除去・自動音量調整をオフ）
+const AUDIO_CONSTRAINTS = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+// ------------------------------------------------------------------
+
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+if (params.get('id')) $('pid').value = params.get('id');   // ?id=P001 でIDを自動入力
+const label = params.get('label') || '';                    // ?label=task1 で課題名をファイル名に付与
+
+let recorder, chunks = [], blob = null, stream = null, startTime, tick, sent = false;
+
+function pickMime() {
+  const types = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg;codecs=opus'];
+  return types.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
+}
+
+function status(msg, cls) {
+  $('status').textContent = msg;
+  $('status').className = cls || '';
+}
+
+function fmt(sec) {
+  return String(Math.floor(sec / 60)).padStart(2, '0') + ':' + String(sec % 60).padStart(2, '0');
+}
+
+$('rec').onclick = async () => {
+  if (!$('pid').value.trim()) { status('参加者IDを入力してください。', 'err'); return; }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
+  } catch (e) {
+    status('マイクを使えませんでした。ブラウザのマイク許可を確認してください。（' + e.name + '）', 'err');
+    return;
+  }
+  const mime = pickMime();
+  recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+  chunks = []; blob = null; sent = false;
+  recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  recorder.onstop = onStopped;
+  recorder.start(1000);
+
+  startTime = Date.now();
+  tick = setInterval(() => {
+    const s = Math.floor((Date.now() - startTime) / 1000);
+    $('timer').textContent = fmt(s);
+    if (s >= MAX_SECONDS) $('stop').click();
+  }, 250);
+
+  $('rec').disabled = true; $('stop').disabled = false;
+  $('send').disabled = true; $('redo').disabled = true; $('pid').disabled = true;
+  $('player').hidden = true;
+  status('録音中…');
+};
+
+$('stop').onclick = () => {
+  if (recorder && recorder.state !== 'inactive') recorder.stop();
+  clearInterval(tick);
+  $('stop').disabled = true;
+};
+
+function onStopped() {
+  stream.getTracks().forEach(t => t.stop());
+  blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+  $('player').src = URL.createObjectURL(blob);
+  $('player').hidden = false;
+  if (AUTO_UPLOAD) { upload(); return; }
+  $('send').disabled = false; $('redo').disabled = false;
+  status('再生して確認し、「送信する」を押してください。');
+}
+
+$('redo').onclick = () => {
+  blob = null; $('player').hidden = true; $('timer').textContent = '00:00';
+  $('rec').disabled = false; $('send').disabled = true; $('redo').disabled = true; $('pid').disabled = false;
+  status('もう一度「録音開始」を押してください。');
+};
+
+$('send').onclick = upload;
+
+async function upload() {
+  if (!blob) return;
+  $('send').disabled = true; $('redo').disabled = true;
+  status('送信中です。画面を閉じないでください…');
+  try {
+    const base64 = await new Promise((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(r.result.split(',')[1]);
+      r.onerror = rej;
+      r.readAsDataURL(blob);
+    });
+    // Content-Type を付けない（text/plain 扱い）ことで、Apps Script へ直接送れます
+    const resp = await fetch(ENDPOINT, {
+      method: 'POST',
+      body: JSON.stringify({
+        token: TOKEN,
+        participantId: $('pid').value.trim(),
+        label: label,
+        mimeType: blob.type,
+        audio: base64
+      })
+    });
+    const result = await resp.json();
+    if (!result.ok) throw new Error(result.error);
+    sent = true;
+    status('送信しました（' + result.name + '）。ありがとうございました。', 'ok');
+    $('rec').disabled = false; $('pid').disabled = false;
+  } catch (e) {
+    status('送信に失敗しました。もう一度「送信する」を押してください。（' + e.message + '）', 'err');
+    $('send').disabled = false; $('redo').disabled = false;
+  }
+}
+
+// 未送信のまま閉じようとしたら警告
+window.addEventListener('beforeunload', e => {
+  if (blob && !sent) { e.preventDefault(); e.returnValue = ''; }
+});
+
+if (!window.MediaRecorder) status('このブラウザは録音に対応していません。最新のChrome / Safari / Edgeをお使いください。', 'err');
+</script>
+</body>
+</html>
